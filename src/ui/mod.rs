@@ -2,6 +2,8 @@ mod demo;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod detail;
+#[cfg(windows)]
+mod elevate;
 mod graph;
 mod home;
 mod theme;
@@ -140,6 +142,9 @@ pub struct App {
     elevated: bool,
     /// A probe started, not reporting yet.
     asking: Option<Source>,
+    /// Windows' answer to « run as administrator », asked by Allow.
+    #[cfg(windows)]
+    restarting: Option<std::sync::mpsc::Receiver<Result<bool, String>>>,
     missing: Option<Missing>,
     stats: Stats,
     book: Book,
@@ -180,8 +185,17 @@ pub fn run() -> anyhow::Result<()> {
     // SAFETY: plain system call.
     let root = unsafe { libc::geteuid() } == 0;
     #[cfg(windows)]
-    let root = false;
-    let missing = at_launch(demo, root);
+    let root = elevate::is_admin();
+    #[cfg_attr(not(windows), expect(unused_mut))]
+    let mut missing = at_launch(demo, root);
+    // Asked before any window: the one started as administrator then opens alone.
+    #[cfg(windows)]
+    if missing == Some(Missing::NotAsked) {
+        match after_asking(elevate::restart(arguments())) {
+            Launch::Quit => return Ok(()),
+            Launch::Window(why) => missing = why,
+        }
+    }
     eframe::run_native(
         "Polso",
         options,
@@ -199,6 +213,8 @@ pub fn run() -> anyhow::Result<()> {
                 source: probe::start(if demo { Mode::Demo } else { Mode::Unprivileged }),
                 elevated: false,
                 asking: (missing == Some(Missing::Waiting)).then(|| probe::start(Mode::Elevated)),
+                #[cfg(windows)]
+                restarting: None,
                 missing,
                 stats: Stats::new(),
                 book: Book::default(),
@@ -274,6 +290,28 @@ fn direct3d(plain: bool) -> eframe::egui_wgpu::WgpuConfiguration {
 }
 
 /// Root needs no password: the probe starts at once.
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+enum Launch {
+    Quit,
+    Window(Option<Missing>),
+}
+
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+fn after_asking(asked: Result<bool, String>) -> Launch {
+    match asked {
+        Ok(true) => Launch::Quit,
+        Ok(false) => Launch::Window(Some(Missing::Refused)),
+        Err(why) => Launch::Window(Some(Missing::Stopped(why))),
+    }
+}
+
+/// The new Polso keeps the plain window, if this one was opened plainly.
+#[cfg(windows)]
+fn arguments() -> &'static str {
+    if is_plain() { PLAIN } else { "" }
+}
+
 fn at_launch(demo: bool, root: bool) -> Option<Missing> {
     match (demo, root) {
         (true, _) => None,
@@ -367,9 +405,28 @@ impl App {
         self.cards.history.iter().filter(|p| p.at_ms > from).copied().collect()
     }
 
+    #[cfg(target_os = "linux")]
     fn allow(&mut self) {
         self.asking = Some(probe::start(Mode::Elevated));
         self.missing = Some(Missing::Waiting);
+    }
+
+    #[cfg(windows)]
+    fn allow(&mut self) {
+        let (answer, restarting) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answer.send(elevate::restart(arguments())));
+        self.restarting = Some(restarting);
+        self.missing = Some(Missing::Waiting);
+    }
+
+    #[cfg(windows)]
+    fn answered(&mut self, ctx: &egui::Context) {
+        let Some(answer) = self.restarting.as_ref().and_then(|r| r.try_recv().ok()) else { return };
+        self.restarting = None;
+        match after_asking(answer) {
+            Launch::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Launch::Window(missing) => self.missing = missing,
+        }
     }
 
     fn banner(&mut self, ui: &mut Ui, look: Look) {
@@ -537,6 +594,8 @@ impl eframe::App for App {
             }
         }
         self.drain();
+        #[cfg(windows)]
+        self.answered(&ctx);
         ctx.request_repaint_after(Duration::from_millis(500));
         let config = &self.store.config;
         let look = widgets::look(&ctx, config.language(), config.unit);
@@ -594,5 +653,12 @@ mod tests {
         assert_eq!(at_launch(false, false), Some(Missing::NotAsked));
         assert_eq!(at_launch(false, true), Some(Missing::Waiting), "root starts the probe at once");
         assert_eq!(at_launch(true, true), None);
+    }
+
+    #[test]
+    fn allow_restarts_only_when_windows_said_yes() {
+        assert_eq!(after_asking(Ok(true)), Launch::Quit, "the Polso started as administrator takes over");
+        assert_eq!(after_asking(Ok(false)), Launch::Window(Some(Missing::Refused)));
+        assert_eq!(after_asking(Err("no shell".into())), Launch::Window(Some(Missing::Stopped("no shell".into()))));
     }
 }
