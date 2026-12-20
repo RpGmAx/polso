@@ -64,24 +64,41 @@ It never blocks, slows down or changes any traffic.
 
 If the password is not given, Polso carries on with the partial figures.
 
+### On Windows
+
+Windows asks at launch whether Polso may run as administrator (the usual prompt). As
+administrator, Polso reads Windows' own network events (ETW): every program and service,
+TCP and UDP, and the names their DNS queries returned. A service is one line, even when
+Windows runs it inside a shared `svchost`. Here too nothing is blocked or changed, and nothing
+is written to disk.
+
+If you say no, Polso opens anyway with each program's connections and listening ports, but
+no rates: Windows tells an ordinary account who talks to whom, not how much. **Allow** asks
+again.
+
 ## Download
 
 Linux (x86_64; the probe needs kernel 6.4 or later with BTF, as on every major distribution): `polso-x86_64.AppImage` from the
 [releases](../../releases), then make it executable and open it. The first launch adds
 Polso to the applications menu.
 
-Windows will follow.
+Windows (10 or Server 2016 and later, 64-bit): `polso-x86_64.exe` from the
+[releases](../../releases). It is one file, with nothing to install. SmartScreen may warn about
+a downloaded program it does not know yet: **More info**, then **Run anyway**.
 
 ## Build
 
-You need Rust (stable), clang and the libbpf headers (`libbpf` on Arch, `libbpf-dev` on
-Debian and Ubuntu).
+You need Rust (stable). On Linux, also clang and the libbpf headers (`libbpf` on Arch,
+`libbpf-dev` on Debian and Ubuntu).
 
 ```bash
 cargo build --release              # target/release/polso
 scripts/package.sh                 # dist/polso-x86_64.AppImage, needs appimagetool
 POLSO_DEMO=1 cargo run             # the window with made-up figures, no password
+scripts/package.sh windows         # dist/polso-x86_64.exe, on Windows or with mingw-w64
 ```
+
+From Linux, the Windows build needs mingw-w64 and `rustup target add x86_64-pc-windows-gnu`.
 
 Tests: `cargo test`. The probe's own tests need root:
 
@@ -91,12 +108,17 @@ test=$(cargo test --test probe_root --no-run --message-format=json \
 sudo "$test" --ignored --test-threads=1
 ```
 
+On Windows, from a terminal run as administrator:
+`cargo test --test probe_windows -- --ignored --test-threads=1`.
+
 ## Limits
 
 - A program that resolves names over encrypted DNS (DNS over HTTPS, as some browsers do)
   and hides the server name of its connections (Encrypted Client Hello) shows addresses, or
   the guess of a reverse lookup.
 - The probe needs Linux 6.4 or later; without it, only the view without the password is left.
+- On Windows, names come from DNS only, and a program that ends within a second of its last
+  bytes may show as a process number.
 - Bytes are counted as programs send and receive them: headers and retransmissions are
   not, which is why the network card shows a little more than the sum of the programs.
 
