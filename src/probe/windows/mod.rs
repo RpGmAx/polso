@@ -5,8 +5,8 @@ mod procs;
 mod tables;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ferrisetw::trace::UserTrace;
@@ -40,6 +40,31 @@ struct Running {
     _mutex: Owned,
 }
 
+#[derive(Default)]
+struct Slot {
+    running: Option<Running>,
+    dropped: bool,
+}
+
+fn lock(slot: &Mutex<Slot>) -> std::sync::MutexGuard<'_, Slot> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Kept by the source. The session starts on the probe's thread, so as not to hold up the window:
+/// dropped before it has started, the source leaves that thread to stop it.
+struct Keep(Arc<Mutex<Slot>>);
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        let running = {
+            let mut slot = lock(&self.0);
+            slot.dropped = true;
+            slot.running.take()
+        };
+        drop(running);
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -50,34 +75,52 @@ fn next_second() {
     std::thread::sleep(Duration::from_millis(1_000 - u64::from(into)));
 }
 
-fn failed(why: String) -> Source {
-    let (sender, events) = channel();
-    let _ = sender.send(SourceEvent::Message(ProbeMessage::Failed(why)));
-    Source { events, _keep: None }
-}
-
-pub fn start_elevated() -> Source {
+/// The mutex, then the session; if either cannot be had, the window is told why.
+fn begin(seen: &Arc<Mutex<etw::Seen>>, sender: &Sender<SourceEvent>) -> Option<Running> {
     let name: Vec<u16> = MUTEX.encode_utf16().chain([0]).collect();
     // SAFETY: a null-terminated name; the handle is closed by `Owned`.
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     // SAFETY: read right after the call it describes.
     let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let failed = |why| {
+        let _ = sender.send(SourceEvent::Message(ProbeMessage::Failed(why)));
+    };
     if mutex.is_null() {
-        return failed(format!("could not create {MUTEX}: {}", std::io::Error::last_os_error()));
+        failed(format!("could not create {MUTEX}: {}", std::io::Error::last_os_error()));
+        return None;
     }
     let mutex = Owned(mutex);
     if already {
-        let (sender, events) = channel();
+        // Closed before telling: a probe started next must not find the mutex still held by this one.
+        drop(mutex);
         let _ = sender.send(SourceEvent::AlreadyCounting);
-        return Source { events, _keep: None };
+        return None;
     }
-    let seen = Arc::new(Mutex::new(etw::Seen::default()));
-    let trace = match etw::start(&seen) {
-        Ok(trace) => trace,
-        Err(why) => return failed(why),
-    };
+    match etw::start(seen) {
+        Ok(trace) => Some(Running { _trace: trace, _mutex: mutex }),
+        Err(why) => {
+            failed(why);
+            None
+        }
+    }
+}
+
+pub fn start_elevated() -> Source {
     let (sender, events) = channel();
+    let slot = Arc::new(Mutex::new(Slot::default()));
+    let keep = Keep(Arc::clone(&slot));
     std::thread::spawn(move || {
+        let seen = Arc::new(Mutex::new(etw::Seen::default()));
+        let Some(running) = begin(&seen, &sender) else { return };
+        {
+            let mut slot = lock(&slot);
+            if slot.dropped {
+                drop(slot);
+                drop(running);
+                return;
+            }
+            slot.running = Some(running);
+        }
         let mut describer = procs::Describer::default();
         for tick in 1u64.. {
             next_second();
@@ -116,7 +159,7 @@ pub fn start_elevated() -> Source {
             }
         }
     });
-    Source { events, _keep: Some(Box::new(Running { _trace: trace, _mutex: mutex })) }
+    Source { events, _keep: Some(Box::new(keep)) }
 }
 
 /// Not described yet, or its pid now belongs to a newer process. A process gone keeps its description.
