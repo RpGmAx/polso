@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Polso
+Comment=See which program uses the network
+Exec=polso
+Icon=polso
+Terminal=false
+Categories=Network;System;Monitor;

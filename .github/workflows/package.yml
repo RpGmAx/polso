@@ -1,0 +1,91 @@
+# Tests, root tests of the kernel probe, and the AppImage, on every push to main.
+# A v* tag publishes the AppImage already built and tested for the same commit of main.
+name: package
+
+on:
+  push:
+    tags: ["v*"]
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    if: "!startsWith(github.ref, 'refs/tags/')"
+    # The oldest available Ubuntu: an AppImage runs on distros with this glibc or newer.
+    runs-on: ubuntu-22.04
+    env:
+      # Useless here, and several times the size of the cache.
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        id: rust
+      - name: Compiled dependencies of former runs
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.*', '.cargo/*') }}
+          restore-keys: ${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          # clang and the libbpf headers build the kernel part (ebpf/polso.bpf.c).
+          sudo apt-get install -y clang libbpf-dev
+          sudo curl -fsSL -o /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  /usr/local/bin/appimagetool" | sha256sum -c
+          sudo chmod +x /usr/local/bin/appimagetool
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
+      - name: Tests
+        run: cargo test --no-fail-fast
+      - name: Tests of the probe, as root
+        run: |
+          test=$(cargo test --test probe_root --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "probe_root") | .executable')
+          sudo "$test" --ignored --test-threads=1
+      - name: Package
+        run: scripts/package.sh linux
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/polso-x86_64.AppImage
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Wait for the package of this commit
+        id: main
+        timeout-minutes: 120
+        run: |
+          while true; do
+            read -r run state result < <(gh run list --workflow package.yml --branch main \
+              --event push --commit "$GITHUB_SHA" --limit 1 --json databaseId,status,conclusion \
+              --jq '.[0] // {} | "\(.databaseId // "none") \(.status // "missing") \(.conclusion)"') || true
+            echo "run $run: $state $result"
+            if [ "$state" = completed ]; then
+              [ "$result" = success ] || { echo "::error::Run $run of main did not succeed: nothing is published."; exit 1; }
+              break
+            fi
+            sleep 30
+          done
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: Publish it
+        env:
+          RUN: ${{ steps.main.outputs.run }}
+        run: |
+          gh run download "$RUN" --name linux --dir dist
+          cd dist
+          sha256sum polso-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "" ./*
