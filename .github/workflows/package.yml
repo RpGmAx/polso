@@ -1,5 +1,6 @@
-# Tests, root tests of the kernel probe, and the AppImage, on every push to main.
-# A v* tag publishes the AppImage already built and tested for the same commit of main.
+# Tests, the probe's tests as root or administrator, the AppImage and the Windows exe, each on
+# its own system, on every push to main. A v* tag publishes those already built and tested for
+# the same commit of main.
 name: package
 
 on:
@@ -12,8 +13,18 @@ on:
 jobs:
   build:
     if: "!startsWith(github.ref, 'refs/tags/')"
-    # The oldest available Ubuntu: an AppImage runs on distros with this glibc or newer.
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest available Ubuntu: an AppImage runs on distros with this glibc or newer.
+          - os: ubuntu-22.04
+            target: linux
+            artifact: dist/polso-x86_64.AppImage
+          - os: windows-latest
+            target: windows
+            artifact: dist/polso-x86_64.exe
+    runs-on: ${{ matrix.os }}
     env:
       # Useless here, and several times the size of the cache.
       CARGO_INCREMENTAL: 0
@@ -32,7 +43,8 @@ jobs:
             target
           key: ${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.*', '.cargo/*') }}
           restore-keys: ${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-
-      - name: Build tools
+      - name: Linux build tools
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           # clang and the libbpf headers build the kernel part (ebpf/polso.bpf.c).
@@ -45,16 +57,21 @@ jobs:
       - name: Tests
         run: cargo test --no-fail-fast
       - name: Tests of the probe, as root
+        if: runner.os == 'Linux'
         run: |
           test=$(cargo test --test probe_root --no-run --message-format=json \
             | jq -r 'select(.profile.test == true and .target.name == "probe_root") | .executable')
           sudo "$test" --ignored --test-threads=1
+      - name: Tests of the probe, as administrator
+        if: runner.os == 'Windows'
+        run: cargo test --test probe_windows -- --ignored --test-threads=1
       - name: Package
-        run: scripts/package.sh linux
+        shell: bash
+        run: scripts/package.sh ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
-          name: linux
-          path: dist/polso-x86_64.AppImage
+          name: ${{ matrix.target }}
+          path: ${{ matrix.artifact }}
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -65,7 +82,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Wait for the package of this commit
+      - name: Wait for the packages of this commit
         id: main
         timeout-minutes: 120
         run: |
@@ -81,11 +98,13 @@ jobs:
             sleep 30
           done
           echo "run=$run" >> "$GITHUB_OUTPUT"
-      - name: Publish it
+      - name: Publish them
         env:
           RUN: ${{ steps.main.outputs.run }}
         run: |
-          gh run download "$RUN" --name linux --dir dist
+          for target in linux windows; do
+            gh run download "$RUN" --name "$target" --dir dist
+          done
           cd dist
           sha256sum polso-* > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "" ./*
