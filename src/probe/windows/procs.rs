@@ -5,10 +5,10 @@ use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation};
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation, ProcessImageFileName};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, LocalFree, UNICODE_STRING};
 use windows_sys::Win32::Security::{GetTokenInformation, LookupAccountSidW, TOKEN_QUERY, TOKEN_USER, TokenUser};
-use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, QueryDosDeviceW, VerQueryValueW};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW, SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE,
     SERVICE_ACTIVE, SERVICE_WIN32,
@@ -75,7 +75,43 @@ fn image(process: &Handle) -> Option<PathBuf> {
     let mut length = buffer.len() as u32;
     // SAFETY: the buffer and its length in UTF-16 units.
     let ok = unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut length) } != 0;
-    ok.then(|| PathBuf::from(OsString::from_wide(&buffer[..length as usize])))
+    if ok {
+        return Some(PathBuf::from(OsString::from_wide(&buffer[..length as usize])));
+    }
+    // A process that has ended has no Win32 name any more, but still its kernel one.
+    let native = unicode(&query(process, ProcessImageFileName)?)?;
+    Some(PathBuf::from(dos_path(&native, &drives()).unwrap_or(native)))
+}
+
+/// The string a `UNICODE_STRING` at the start of `buffer` points to.
+fn unicode(buffer: &[u64]) -> Option<String> {
+    // SAFETY: the buffer starts with a UNICODE_STRING whose text lies in the buffer.
+    unsafe {
+        let text = &*buffer.as_ptr().cast::<UNICODE_STRING>();
+        (!text.Buffer.is_null() && text.Length > 0).then(|| from_wide(std::slice::from_raw_parts(text.Buffer, usize::from(text.Length) / 2)))
+    }
+}
+
+/// Each drive letter with the device behind it: `C:` and `\Device\HarddiskVolume3`.
+fn drives() -> Vec<(String, String)> {
+    ('A'..='Z')
+        .filter_map(|letter| {
+            let drive = format!("{letter}:");
+            let mut target = vec![0u16; 1_024];
+            // SAFETY: a null-terminated name, and the buffer with its length in UTF-16 units.
+            let length = unsafe { QueryDosDeviceW(wide(&drive).as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+            let target = target[..length as usize].split(|&c| c == 0).next()?;
+            (!target.is_empty()).then(|| (drive, from_wide(target)))
+        })
+        .collect()
+}
+
+/// `\Device\HarddiskVolume3\Windows\x.exe` → `C:\Windows\x.exe`.
+fn dos_path(native: &str, drives: &[(String, String)]) -> Option<String> {
+    drives.iter().find_map(|(drive, device)| {
+        let rest = native.strip_prefix(device.as_str())?;
+        rest.starts_with('\\').then(|| format!("{drive}{rest}"))
+    })
 }
 
 /// `NtQueryInformationProcess` into a buffer of the size it asks for.
@@ -98,16 +134,8 @@ fn parent(process: &Handle) -> u32 {
 }
 
 fn command_line(process: &Handle) -> Vec<String> {
-    let Some(buffer) = query(process, ProcessCommandLineInformation) else { return Vec::new() };
-    // SAFETY: the buffer starts with a UNICODE_STRING pointing into the buffer.
-    let line = unsafe {
-        let text = &*buffer.as_ptr().cast::<UNICODE_STRING>();
-        if text.Buffer.is_null() || text.Length == 0 {
-            return Vec::new();
-        }
-        std::slice::from_raw_parts(text.Buffer, usize::from(text.Length) / 2).to_vec()
-    };
-    let line: Vec<u16> = line.into_iter().chain([0]).collect();
+    let Some(line) = query(process, ProcessCommandLineInformation).as_deref().and_then(unicode) else { return Vec::new() };
+    let line = wide(&line);
     let mut count = 0;
     // SAFETY: a null-terminated, non-empty line (an empty one would give this program's own path).
     let arguments = unsafe { CommandLineToArgvW(line.as_ptr(), &mut count) };
@@ -256,5 +284,26 @@ impl Describer {
             exe,
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_paths_become_drive_paths() {
+        let drives = [("C:".to_owned(), r"\Device\HarddiskVolume3".to_owned()), ("D:".to_owned(), r"\Device\HarddiskVolume30".to_owned())];
+        assert_eq!(dos_path(r"\Device\HarddiskVolume3\Windows\x.exe", &drives).as_deref(), Some(r"C:\Windows\x.exe"));
+        assert_eq!(dos_path(r"\Device\HarddiskVolume30\a.exe", &drives).as_deref(), Some(r"D:\a.exe"));
+        assert_eq!(dos_path(r"\Device\Mup\server\a.exe", &drives), None);
+    }
+
+    #[test]
+    fn this_process_is_described() {
+        let me = Describer::default().describe(std::process::id()).unwrap();
+        assert_eq!(me.exe, std::env::current_exe().unwrap());
+        assert!(!me.cmdline.is_empty() && !me.user.is_empty() && me.start_time > 0, "{me:?}");
+        assert_eq!(start_time(std::process::id()), Some(me.start_time));
     }
 }

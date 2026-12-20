@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAdd
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use polso::model::proto::{ProbeMessage, Report};
+use polso::model::proto::{ProbeMessage, ProcessInfo, Report};
 use polso::probe::{Mode, Source, SourceEvent, start};
 
 const CHILD: &str = "POLSO_TEST_CHILD";
@@ -124,13 +124,14 @@ fn a_short_lived_process_keeps_its_name() {
     let pid = child.id();
     assert!(child.wait().unwrap().success());
     let exe = std::env::current_exe().unwrap();
-    let (mut named, mut sent) = (false, 0);
+    let (mut described, mut sent) = (Vec::new(), 0);
+    let named = |described: &[ProcessInfo]| described.iter().any(|p| p.exe.to_string_lossy().eq_ignore_ascii_case(&exe.to_string_lossy()));
     reports(&source, 15, |report| {
-        named |= report.processes.iter().any(|p| p.pid == pid && p.exe.to_string_lossy().eq_ignore_ascii_case(&exe.to_string_lossy()));
+        described.extend(report.processes.iter().filter(|p| p.pid == pid).cloned());
         sent += report.flows.iter().filter(|f| f.pid == pid).map(|f| f.tx).sum::<u64>();
-        named && sent == PER_CONNECTION as u64
+        named(&described) && sent == PER_CONNECTION as u64
     });
-    assert!(named, "the child {pid} was not described as {}", exe.display());
+    assert!(named(&described), "the child {pid} was described as {described:?}, not as {}", exe.display());
     assert_eq!(sent, PER_CONNECTION as u64);
 }
 
