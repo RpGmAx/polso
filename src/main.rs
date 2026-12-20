@@ -1,29 +1,73 @@
-#[cfg(windows)]
-mod measure_windows;
-#[cfg(target_os = "linux")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod ui;
 
-fn main() -> anyhow::Result<()> {
-    #[cfg(windows)]
-    return measure();
+fn main() {
     #[cfg(target_os = "linux")]
     {
         polso::appimage::leave_environment();
         if std::env::args().nth(1).as_deref() == Some(polso::probe::ARGUMENT) {
-            return polso::probe::run_privileged();
+            if let Err(e) = polso::probe::run_privileged() {
+                eprintln!("polso: {e:#}");
+                std::process::exit(1);
+            }
+            return;
         }
-        ui::run()
+    }
+    #[cfg(windows)]
+    {
+        only_system_libraries();
+        // Without a console, a panic would close the window without a word.
+        let default = std::panic::take_hook();
+        let window = std::thread::current().id();
+        std::panic::set_hook(Box::new(move |panic| {
+            default(panic);
+            if std::thread::current().id() == window && !opened_plainly() {
+                report(&panic.to_string());
+            }
+        }));
+    }
+    if let Err(e) = ui::run() {
+        #[cfg(windows)]
+        if opened_plainly() {
+            return;
+        }
+        report(&format!("{e:#}"));
+        std::process::exit(1);
     }
 }
 
-/// Until the window exists, the Windows build is the measurement trial.
+/// A window that failed before its first picture gets a second chance with an ordinary frame.
+/// Returns whether another Polso took over.
 #[cfg(windows)]
-fn measure() -> anyhow::Result<()> {
-    let url = std::env::args().nth(2).unwrap_or_else(|| measure_windows::DEFAULT_URL.into());
-    println!("Polso measurement: about a minute, please wait…");
-    let report = measure_windows::run(&url);
-    let file = std::env::current_exe()?.with_file_name("polso-measure.txt");
-    std::fs::write(&file, &report)?;
-    measure_windows::show(&format!("{report}\n\nSaved to {}", file.display()));
-    Ok(())
+fn opened_plainly() -> bool {
+    if ui::is_plain() || ui::DRAWN.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let Ok(program) = std::env::current_exe() else {
+        return false;
+    };
+    std::process::Command::new(program).args(std::env::args_os().skip(1)).arg(ui::PLAIN).spawn().is_ok()
+}
+
+/// A file planted next to the .exe, in Downloads for instance, must not be loaded.
+#[cfg(windows)]
+fn only_system_libraries() {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+    // SAFETY: takes a flag, and nothing has been loaded by name yet.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
+
+#[cfg(not(windows))]
+fn report(error: &str) {
+    eprintln!("polso: {error}");
+}
+
+/// There is no console to print to.
+#[cfg(windows)]
+fn report(error: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // SAFETY: both texts are NUL-terminated and outlive the call.
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(error).as_ptr(), wide("Polso").as_ptr(), MB_ICONERROR) };
 }

@@ -8,6 +8,15 @@ fn main() {
     println!("cargo:rustc-env=ICON_NAME=polso{hash:08x}");
     println!("cargo:rerun-if-changed=assets/polso.svg");
     println!("cargo:rerun-if-changed=ebpf/polso.bpf.c");
+    println!("cargo:rerun-if-changed=assets/icons/polso.ico");
+    // The icon and name Windows Explorer shows for the .exe.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/icons/polso.ico").set("ProductName", "Polso").set("FileDescription", "Polso");
+        if let Err(e) = res.compile() {
+            println!("cargo:warning=no Windows icon: {e}");
+        }
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }

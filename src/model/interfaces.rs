@@ -24,6 +24,12 @@ pub fn read() -> (u64, u64) {
     totals(&text, |name| std::path::Path::new("/sys/class/net").join(name).join("device").exists())
 }
 
+/// Filled by the Windows probe work; until then the card stays at zero.
+#[cfg(windows)]
+pub fn read() -> (u64, u64) {
+    (0, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

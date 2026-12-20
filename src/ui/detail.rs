@@ -211,14 +211,8 @@ fn server_row(ui: &mut Ui, look: Look, server: &Server, unfolded: bool) -> Respo
 
 /// « 12:03:41 », in the PC's time zone.
 fn clock(at_ms: u64) -> String {
-    let seconds = (at_ms / 1_000) as libc::time_t;
-    // SAFETY: zeroed tm is valid; both pointers outlive the call.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&seconds, &mut tm);
-        tm
-    };
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    use chrono::TimeZone;
+    chrono::Local.timestamp_millis_opt(at_ms as i64).single().map_or_else(String::new, |t| t.format("%H:%M:%S").to_string())
 }
 
 fn connection_row(ui: &mut Ui, look: Look, connection: &Connection) {
@@ -259,6 +253,13 @@ mod tests {
             total_rx: 10,
             closed_at: None,
         }
+    }
+
+    #[test]
+    fn clock_reads_local_time() {
+        use chrono::TimeZone;
+        let at = chrono::Local.with_ymd_and_hms(2026, 12, 20, 9, 5, 7).unwrap();
+        assert_eq!(clock(at.timestamp_millis() as u64), "09:05:07");
     }
 
     #[test]

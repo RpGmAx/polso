@@ -1,4 +1,5 @@
 mod demo;
+#[cfg(target_os = "linux")]
 mod desktop;
 mod detail;
 mod graph;
@@ -28,6 +29,21 @@ use widgets::{Look, Way};
 
 /// Of the window itself, which has no frame of its own.
 const CORNER: u8 = 12;
+
+/// A plain window, framed by the system: the second chance of a window whose first picture failed.
+pub const PLAIN: &str = "--plain";
+
+pub fn is_plain() -> bool {
+    static PLAINLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::args().any(|a| a == PLAIN));
+    *PLAINLY
+}
+
+fn corner() -> u8 {
+    if is_plain() { 0 } else { CORNER }
+}
+
+/// Whether the window has been drawn at least once.
+pub static DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const EDGE: f32 = 6.0;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -140,6 +156,7 @@ pub fn now_ms() -> u64 {
 
 pub fn run() -> anyhow::Result<()> {
     // Before the window: on Wayland its icon comes from there.
+    #[cfg(target_os = "linux")]
     if let Some(appimage) = polso::appimage::path() {
         desktop::add_to_menu(appimage);
     }
@@ -151,19 +168,30 @@ pub fn run() -> anyhow::Result<()> {
             .with_app_id("polso")
             .with_inner_size([860.0, 660.0])
             .with_min_inner_size([640.0, 440.0])
-            .with_decorations(false)
-            .with_transparent(true)
+            .with_decorations(is_plain())
+            .with_transparent(!is_plain())
             .with_icon(icon),
+        #[cfg(windows)]
+        wgpu_options: direct3d(is_plain()),
         ..Default::default()
     };
     let demo = std::env::var_os("POLSO_DEMO").is_some();
+    #[cfg(target_os = "linux")]
     // SAFETY: plain system call.
-    let missing = at_launch(demo, unsafe { libc::geteuid() } == 0);
+    let root = unsafe { libc::geteuid() } == 0;
+    #[cfg(windows)]
+    let root = false;
+    let missing = at_launch(demo, root);
     eframe::run_native(
         "Polso",
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window().filter(|_| !is_plain()) {
+                // The shadow comes with a frame of the system, seen through the corners.
+                winit::platform::windows::WindowExtWindows::set_undecorated_shadow(&**window, false);
+            }
             let store = Store::new(config::dir());
             let mut app = App {
                 icon: cc.egui_ctx.load_texture("icon", image, egui::TextureOptions::LINEAR),
@@ -187,6 +215,62 @@ pub fn run() -> anyhow::Result<()> {
         }),
     )
     .map_err(|e| anyhow!("{e}"))
+}
+
+/// Windows fills a new window with white, below what Varco draws and as large as the window is
+/// then. Black written by GDI has no opacity.
+#[cfg(windows)]
+fn clear_backdrop(window: &winit::window::Window) {
+    use windows_sys::Win32::Graphics::Gdi::{BLACKNESS, GetDC, PatBlt, ReleaseDC};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let size = window.inner_size();
+    unsafe {
+        let dc = GetDC(hwnd);
+        if !dc.is_null() {
+            PatBlt(dc, 0, 0, size.width as i32, size.height as i32, BLACKNESS);
+            ReleaseDC(hwnd, dc);
+        }
+    }
+}
+
+/// Direct3D 12 comes with a processor-only renderer, for PCs without a graphics card.
+#[cfg(windows)]
+fn direct3d(plain: bool) -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use std::sync::Arc;
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    setup.instance_descriptor.flags = wgpu::InstanceFlags::empty();
+    if !plain {
+        // The only way to see through the corners.
+        setup
+            .instance_descriptor
+            .backend_options
+            .dx12
+            .presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    }
+    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+        let rank = |adapter: &&wgpu::Adapter| match adapter.get_info().device_type {
+            wgpu::DeviceType::IntegratedGpu => 0,
+            wgpu::DeviceType::DiscreteGpu => 1,
+            wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => 2,
+            wgpu::DeviceType::Cpu => 3,
+        };
+        adapters
+            .iter()
+            .filter(|adapter| surface.is_none_or(|s| adapter.is_surface_supported(s)))
+            .min_by_key(rank)
+            .cloned()
+            .ok_or_else(|| "Direct3D 12 is not available on this PC".to_owned())
+    }));
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
 }
 
 /// Root needs no password: the probe starts at once.
@@ -329,7 +413,7 @@ impl App {
         let home = self.screen == Screen::Home;
         let strip = ui.max_rect();
         widgets::grip(ui, strip, "strip");
-        let round = CornerRadius { nw: CORNER, sw: CORNER, ..CornerRadius::ZERO };
+        let round = CornerRadius { nw: corner(), sw: corner(), ..CornerRadius::ZERO };
         ui.painter().rect_filled(strip, round, STRIP);
         ui.vertical_centered(|ui| {
             if home {
@@ -418,7 +502,7 @@ impl App {
     fn resize_edges(&self, ui: &mut Ui) {
         use egui::viewport::ResizeDirection as To;
         let window = ui.ctx().viewport_rect();
-        let corner = f32::from(CORNER);
+        let corner = f32::from(corner());
         let edges = [
             (Rect::from_min_max(pos2(window.right() - EDGE, window.top() + corner), pos2(window.right(), window.bottom() - corner)), To::East, CursorIcon::ResizeHorizontal, "east"),
             (Rect::from_min_max(pos2(window.left() + corner, window.bottom() - EDGE), pos2(window.right() - corner, window.bottom())), To::South, CursorIcon::ResizeVertical, "south"),
@@ -439,6 +523,14 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        if let Some(window) = _frame.winit_window().filter(|_| !is_plain()) {
+            clear_backdrop(window);
+            // At least once after the window is on screen.
+            if ctx.cumulative_frame_nr() < 10 {
+                ctx.request_repaint();
+            }
+        }
         self.drain();
         ctx.request_repaint_after(Duration::from_millis(500));
         let config = &self.store.config;
@@ -446,12 +538,12 @@ impl eframe::App for App {
 
         let window = ctx.viewport_rect();
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let round = CornerRadius::same(if maximized { 0 } else { CORNER });
+        let round = CornerRadius::same(if maximized { 0 } else { corner() });
         let home = self.screen == Screen::Home;
         let strip = if home { 144.0 } else { 46.0 };
         // Not below the strip, and in one go with its outline: edges smoothed twice look jagged.
         let right = window.with_min_x(window.left() + strip);
-        let line = Stroke::new(1.0, look.p.hairline);
+        let line = if is_plain() { Stroke::NONE } else { Stroke::new(1.0, look.p.hairline) };
         ui.painter().with_clip_rect(right).rect(window, round, look.p.base, line, egui::StrokeKind::Inside);
         egui::Panel::left(if home { "wide strip" } else { "strip" })
             .resizable(false)
@@ -480,6 +572,7 @@ impl eframe::App for App {
             self.resize_edges(ui);
         }
         demo::snapshot(&ctx);
+        DRAWN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
