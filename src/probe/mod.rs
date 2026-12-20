@@ -16,6 +16,8 @@ pub mod sockets;
 pub mod tcpdiag;
 #[cfg(target_os = "linux")]
 mod unprivileged;
+#[cfg(windows)]
+mod windows;
 
 use std::sync::mpsc::Receiver;
 
@@ -55,7 +57,11 @@ pub fn start(mode: Mode) -> Source {
         Mode::Unprivileged => Source { events: unprivileged::start(), _keep: None },
         #[cfg(target_os = "linux")]
         Mode::Elevated => elevated(),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        Mode::Unprivileged => Source { events: windows::start_unprivileged(), _keep: None },
+        #[cfg(windows)]
+        Mode::Elevated => windows::start_elevated(),
+        #[cfg(not(any(target_os = "linux", windows)))]
         _ => {
             let (sender, events) = std::sync::mpsc::channel();
             let _ = sender.send(SourceEvent::Ended("not available on this system yet".into()));

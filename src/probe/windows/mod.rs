@@ -1,0 +1,165 @@
+//! Windows: ETW events when running as administrator, the connection tables otherwise.
+
+mod etw;
+mod procs;
+mod tables;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ferrisetw::trace::UserTrace;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+
+use super::tally::{flow_id, plain};
+use super::{Source, SourceEvent};
+use crate::model::proto::{FlowDelta, ProbeMessage, Proto, Report};
+
+const MUTEX: &str = r"Global\PolsoProbe";
+const LISTENING_EVERY: u64 = 5;
+const TABLE_EVERY: u64 = 30;
+
+/// Held while this process counts: one ETW session per machine.
+struct Owned(HANDLE);
+
+// SAFETY: a mutex handle may be closed from any thread.
+unsafe impl Send for Owned {}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: a handle this program opened and closes once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Dropped with the source: the session stops, then the mutex is let go.
+struct Running {
+    _trace: UserTrace,
+    _mutex: Owned,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// Sleeps to the next whole second, so that reports keep their pace.
+fn next_second() {
+    let into = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_millis();
+    std::thread::sleep(Duration::from_millis(1_000 - u64::from(into)));
+}
+
+fn failed(why: String) -> Source {
+    let (sender, events) = channel();
+    let _ = sender.send(SourceEvent::Message(ProbeMessage::Failed(why)));
+    Source { events, _keep: None }
+}
+
+pub fn start_elevated() -> Source {
+    let name: Vec<u16> = MUTEX.encode_utf16().chain([0]).collect();
+    // SAFETY: a null-terminated name; the handle is closed by `Owned`.
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    // SAFETY: read right after the call it describes.
+    let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if mutex.is_null() {
+        return failed(format!("could not create {MUTEX}: {}", std::io::Error::last_os_error()));
+    }
+    let mutex = Owned(mutex);
+    if already {
+        return failed("another Polso window is already counting".to_owned());
+    }
+    let seen = Arc::new(Mutex::new(etw::Seen::default()));
+    let trace = match etw::start(&seen) {
+        Ok(trace) => trace,
+        Err(why) => return failed(why),
+    };
+    let (sender, events) = channel();
+    std::thread::spawn(move || {
+        for tick in 1u64.. {
+            next_second();
+            let open = (tick % TABLE_EVERY == 0).then(tables::connections);
+            let mut report = Report { at_ms: now_ms(), ..Report::default() };
+            {
+                let mut seen = etw::lock(&seen);
+                if let Some(open) = &open {
+                    let open: Vec<_> = open.iter().map(|&(_, local, remote)| (local, remote)).collect();
+                    seen.tally.close_missing(&open);
+                }
+                (report.flows, report.closed) = seen.tally.take();
+                let pids: HashSet<u32> = report.flows.iter().map(|f| f.pid).collect();
+                for pid in pids {
+                    if stale(&seen.known, pid) {
+                        seen.describe(pid);
+                    }
+                }
+                report.processes = std::mem::take(&mut seen.processes);
+                report.names = std::mem::take(&mut seen.names);
+            }
+            if tick % LISTENING_EVERY == 1 {
+                report.listening = Some(tables::listening());
+                describe_listeners(&report, &seen);
+                report.processes.append(&mut etw::lock(&seen).processes);
+            }
+            if sender.send(SourceEvent::Message(ProbeMessage::Report(report))).is_err() {
+                return;
+            }
+        }
+    });
+    Source { events, _keep: Some(Box::new(Running { _trace: trace, _mutex: mutex })) }
+}
+
+/// Programs that only listen send no event, and would stay nameless.
+fn describe_listeners(report: &Report, seen: &Mutex<etw::Seen>) {
+    let mut seen = etw::lock(seen);
+    for listen in report.listening.iter().flatten() {
+        if stale(&seen.known, listen.pid) {
+            seen.describe(listen.pid);
+        }
+    }
+}
+
+/// Not described yet, or its pid now belongs to a newer process. A process gone keeps its description.
+fn stale(known: &HashMap<u32, u64>, pid: u32) -> bool {
+    match known.get(&pid) {
+        None => true,
+        Some(&start) => procs::start_time(pid).is_some_and(|now| now != start),
+    }
+}
+
+pub fn start_unprivileged() -> Receiver<SourceEvent> {
+    let (sender, events) = channel();
+    std::thread::spawn(move || {
+        let mut describer = procs::Describer::default();
+        let mut known: HashMap<u32, u64> = HashMap::new();
+        let mut open: HashSet<u64> = HashSet::new();
+        for tick in 0u64.. {
+            let mut report = Report { at_ms: now_ms(), ..Report::default() };
+            let mut now_open = HashSet::new();
+            for (pid, local, remote) in tables::connections() {
+                let id = flow_id(pid, Proto::Tcp, local, remote);
+                now_open.insert(id);
+                report.flows.push(FlowDelta { id, pid, proto: Proto::Tcp, local: plain(local), remote: plain(remote), tx: 0, rx: 0 });
+            }
+            report.closed = open.difference(&now_open).copied().collect();
+            open = now_open;
+            if tick % LISTENING_EVERY == 0 {
+                report.listening = Some(tables::listening());
+            }
+            let pids: HashSet<u32> = report.flows.iter().map(|f| f.pid).chain(report.listening.iter().flatten().map(|l| l.pid)).collect();
+            for pid in pids {
+                if !stale(&known, pid) {
+                    continue;
+                }
+                let info = describer.describe(pid);
+                known.insert(pid, info.as_ref().map_or(0, |i| i.start_time));
+                report.processes.extend(info);
+            }
+            if sender.send(SourceEvent::Message(ProbeMessage::Report(report))).is_err() {
+                return;
+            }
+            next_second();
+        }
+    });
+    events
+}

@@ -1,6 +1,6 @@
 //! Bytes per connection from send and receive events, as the Windows probe receives them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 
@@ -30,7 +30,7 @@ pub struct Tally {
     flows: HashMap<u64, Entry>,
 }
 
-fn plain(address: SocketAddr) -> SocketAddr {
+pub fn plain(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(normalise(address.ip()), address.port())
 }
 
@@ -61,6 +61,17 @@ impl Tally {
         let (local, remote) = (plain(local), plain(remote));
         for entry in self.flows.values_mut() {
             if entry.delta.proto == Proto::Tcp && entry.delta.local == local && entry.delta.remote == remote {
+                entry.closing = true;
+            }
+        }
+    }
+
+    /// Closes the TCP flows no longer in `open`, the system's table: a connection reset or closed
+    /// before the probe started sends no disconnect event.
+    pub fn close_missing(&mut self, open: &[(SocketAddr, SocketAddr)]) {
+        let open: HashSet<(SocketAddr, SocketAddr)> = open.iter().map(|&(l, r)| (plain(l), plain(r))).collect();
+        for entry in self.flows.values_mut() {
+            if entry.delta.proto == Proto::Tcp && !open.contains(&(entry.delta.local, entry.delta.remote)) {
                 entry.closing = true;
             }
         }
@@ -139,6 +150,19 @@ mod tests {
         for _ in 0..=PEER_IDLE_TICKS {
             assert!(tally.take().1.is_empty());
         }
+    }
+
+    #[test]
+    fn a_tcp_connection_gone_from_the_table_is_closed() {
+        let mut tally = Tally::default();
+        let e = event(true, 10, "1.2.3.4:443");
+        tally.add(&e);
+        tally.add(&NetEvent { proto: Proto::Udp, ..event(true, 10, "8.8.8.8:53") });
+        let id = tally.take().0.into_iter().find(|f| f.proto == Proto::Tcp).unwrap().id;
+        tally.close_missing(&[(e.local, "[::ffff:1.2.3.4]:443".parse().unwrap())]);
+        assert!(tally.take().1.is_empty(), "still in the table");
+        tally.close_missing(&[]);
+        assert_eq!(tally.take().1, vec![id], "UDP has no table to be missing from");
     }
 
     #[test]

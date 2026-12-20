@@ -35,10 +35,24 @@ pub fn read() -> (u64, u64) {
     totals(&text, |name| std::path::Path::new("/sys/class/net").join(name).join("device").exists())
 }
 
-/// Filled by the Windows probe work; until then the card stays at zero.
 #[cfg(windows)]
 pub fn read() -> (u64, u64) {
-    (0, 0)
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    // SAFETY: an out-pointer to a table freed below.
+    if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
+        return (0, 0);
+    }
+    // SAFETY: `NumEntries` rows follow, until FreeMibTable.
+    let rows: Vec<(u8, u32, u64, u64)> = unsafe {
+        std::slice::from_raw_parts(std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(), (*table).NumEntries as usize)
+            .iter()
+            .map(|r| (r.InterfaceAndOperStatusFlags._bitfield, r.Type, r.InOctets, r.OutOctets))
+            .collect()
+    };
+    // SAFETY: the table GetIfTable2 gave.
+    unsafe { FreeMibTable(table.cast()) };
+    windows_totals(&rows)
 }
 
 #[cfg(test)]
