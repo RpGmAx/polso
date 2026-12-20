@@ -7,13 +7,7 @@ use crate::model::proto::ProcessInfo;
 
 pub fn read(pid: u32) -> Option<ProcessInfo> {
     let dir = PathBuf::from(format!("/proc/{pid}"));
-    let stat = fs::read_to_string(dir.join("stat")).ok()?;
-    let close = stat.rfind(')')?;
-    let comm = stat.get(stat.find('(')? + 1..close)?.to_owned();
-    // Fields after the name: state, ppid, … starttime is the 20th.
-    let fields: Vec<&str> = stat.get(close + 2..)?.split_whitespace().collect();
-    let ppid = fields.get(1)?.parse().ok()?;
-    let start_time = fields.get(19)?.parse().ok()?;
+    let (comm, ppid, start_time) = stat(&fs::read_to_string(dir.join("stat")).ok()?)?;
     let exe = fs::read_link(dir.join("exe"))
         .map(|p| PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)")))
         .unwrap_or_default();
@@ -35,6 +29,20 @@ pub fn read(pid: u32) -> Option<ProcessInfo> {
         .unwrap_or_default();
     let container = docker_name(&cgroup);
     Some(ProcessInfo { pid, ppid, start_time, exe, cmdline, user: uid.map(user_name).unwrap_or_default(), cgroup, container, ..Default::default() })
+}
+
+/// Enough to tell whether a pid still holds the process described earlier.
+pub fn start_time(pid: u32) -> Option<u64> {
+    Some(stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?.2)
+}
+
+/// The name, ppid and start time.
+fn stat(text: &str) -> Option<(String, u32, u64)> {
+    let close = text.rfind(')')?;
+    let comm = text.get(text.find('(')? + 1..close)?.to_owned();
+    // Fields after the name: state, ppid, … starttime is the 20th.
+    let fields: Vec<&str> = text.get(close + 2..)?.split_whitespace().collect();
+    Some((comm, fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
 }
 
 /// For a process gone before it could be read: the name the kernel gave.
@@ -86,7 +94,13 @@ mod tests {
     }
 
     #[test]
+    fn the_start_time_alone_matches_the_full_read() {
+        assert_eq!(start_time(std::process::id()), read(std::process::id()).map(|p| p.start_time));
+    }
+
+    #[test]
     fn a_missing_process_is_none() {
         assert!(read(u32::MAX - 1).is_none());
+        assert!(start_time(u32::MAX - 1).is_none());
     }
 }

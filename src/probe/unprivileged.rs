@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::sockets::{self, Socket};
 use super::tcpdiag::{self, Deltas};
 use super::{SourceEvent, procinfo};
-use crate::model::proto::{FlowDelta, ProbeMessage, Proto, Report};
+use crate::model::proto::{FlowDelta, ProbeMessage, ProcessInfo, Proto, Report};
 
 const EVERY: Duration = Duration::from_secs(1);
 const LISTENING_EVERY: u64 = 5;
@@ -52,17 +52,7 @@ pub fn start() -> Receiver<SourceEvent> {
             }
             let pids: HashSet<u32> = report.flows.iter().map(|f| f.pid).chain(report.listening.iter().flatten().map(|l| l.pid)).collect();
             for pid in pids {
-                let mut next = procinfo::read(pid);
-                while let Some(info) = next.take() {
-                    if described.get(&info.pid) == Some(&info.start_time) {
-                        break;
-                    }
-                    described.insert(info.pid, info.start_time);
-                    if info.ppid > 1 {
-                        next = procinfo::read(info.ppid);
-                    }
-                    report.processes.push(info);
-                }
+                describe(pid, &mut described, procinfo::start_time, procinfo::read, &mut report.processes);
             }
             if sender.send(SourceEvent::Message(ProbeMessage::Report(report))).is_err() {
                 return;
@@ -82,11 +72,66 @@ fn listener_unknown(table: &[Socket], owners: &HashMap<u64, u32>, euid: u32) -> 
     table.iter().any(|s| sockets::is_listening(s) && ours(s.uid, euid) && !owners.contains_key(&s.inode))
 }
 
+/// Adds the process and its parents not told yet; a pid already told costs one read of its start time.
+fn describe(
+    pid: u32,
+    described: &mut HashMap<u32, u64>,
+    start_time: impl Fn(u32) -> Option<u64>,
+    read: impl Fn(u32) -> Option<ProcessInfo>,
+    out: &mut Vec<ProcessInfo>,
+) {
+    let mut next = Some(pid);
+    while let Some(pid) = next.take() {
+        if start_time(pid).is_none_or(|start| described.get(&pid) == Some(&start)) {
+            break;
+        }
+        let Some(info) = read(pid) else { break };
+        described.insert(info.pid, info.start_time);
+        if info.ppid > 1 {
+            next = Some(info.ppid);
+        }
+        out.push(info);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::net::SocketAddr;
 
     use super::*;
+
+    fn process(pid: u32, ppid: u32, start_time: u64) -> ProcessInfo {
+        ProcessInfo { pid, ppid, start_time, ..Default::default() }
+    }
+
+    #[test]
+    fn a_process_already_described_is_not_read_again() {
+        let table = [process(30, 20, 300), process(20, 1, 200)];
+        let reads = RefCell::new(Vec::new());
+        let start_time = |pid| table.iter().find(|p| p.pid == pid).map(|p| p.start_time);
+        let read = |pid| {
+            reads.borrow_mut().push(pid);
+            table.iter().find(|p| p.pid == pid).cloned()
+        };
+        let mut described = HashMap::new();
+        let mut out = Vec::new();
+        describe(30, &mut described, start_time, read, &mut out);
+        assert_eq!(out.iter().map(|p| p.pid).collect::<Vec<_>>(), [30, 20], "the parents come along");
+        reads.borrow_mut().clear();
+        out.clear();
+        describe(30, &mut described, start_time, read, &mut out);
+        assert!(out.is_empty() && reads.borrow().is_empty(), "read {:?}", reads.borrow());
+    }
+
+    #[test]
+    fn a_reused_pid_is_described_again() {
+        let mut described = HashMap::from([(30, 300)]);
+        let mut out = Vec::new();
+        describe(30, &mut described, |_| Some(301), |pid| Some(process(pid, 1, 301)), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(described[&30], 301);
+    }
 
     #[test]
     fn only_listeners_of_this_user_call_for_a_new_look() {
