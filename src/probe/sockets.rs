@@ -16,6 +16,7 @@ pub struct Socket {
     pub local: SocketAddr,
     pub remote: SocketAddr,
     pub state: u8,
+    pub uid: u32,
     pub inode: u64,
 }
 
@@ -58,15 +59,19 @@ pub fn owners() -> HashMap<u64, u32> {
 pub fn listening(sockets: &[Socket], owners: &HashMap<u64, u32>) -> Vec<Listen> {
     let mut found: Vec<Listen> = sockets
         .iter()
-        .filter(|s| match s.proto {
-            Proto::Tcp => s.state == TCP_LISTEN,
-            Proto::Udp => s.state == UDP_UNCONNECTED && s.remote.port() == 0,
-        })
+        .filter(|s| is_listening(s))
         .filter_map(|s| Some(Listen { pid: *owners.get(&s.inode)?, proto: s.proto, port: s.local.port() }))
         .collect();
     found.sort_by_key(|l| (l.pid, l.port, l.proto == Proto::Udp));
     found.dedup();
     found
+}
+
+pub fn is_listening(s: &Socket) -> bool {
+    match s.proto {
+        Proto::Tcp => s.state == TCP_LISTEN,
+        Proto::Udp => s.state == UDP_UNCONNECTED && s.remote.port() == 0,
+    }
 }
 
 /// Established TCP connections, with the process holding each.
@@ -85,6 +90,7 @@ fn parse_line(line: &str, proto: Proto) -> Option<Socket> {
         local: parse_address(fields.get(1)?)?,
         remote: parse_address(fields.get(2)?)?,
         state: u8::from_str_radix(fields.get(3)?, 16).ok()?,
+        uid: fields.get(7)?.parse().ok()?,
         inode: fields.get(9)?.parse().ok()?,
     })
 }
@@ -121,6 +127,13 @@ mod tests {
         assert_eq!(parse_address("00000000000000000000000001000000:0016"), Some("[::1]:22".parse().unwrap()));
         assert_eq!(parse_address("0000000000000000FFFF00000100007F:0050"), Some("127.0.0.1:80".parse().unwrap()));
         assert_eq!(parse_address("zz:1"), None);
+    }
+
+    #[test]
+    fn reads_the_owner_of_a_socket() {
+        let line = "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 34567 1 0000000000000000 100 0 0 10 0";
+        let socket = parse_line(line, Proto::Tcp).unwrap();
+        assert_eq!((socket.state, socket.uid, socket.inode), (TCP_LISTEN, 1000, 34567));
     }
 
     #[test]
