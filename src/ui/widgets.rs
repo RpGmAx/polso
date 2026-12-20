@@ -83,12 +83,17 @@ pub fn medium_font(size: f32) -> FontId {
     FontId::new(size, theme::medium())
 }
 
-/// « ↓ 29,9 Mo/s   ↑ 327 ko/s ».
-pub fn rates(ui: &mut Ui, look: Look, rate: Point, size: f32) {
+/// A rate, or a dash where it is not known.
+pub fn shown_rate(look: Look, rate: Option<f64>) -> String {
+    rate.map_or_else(|| "—".to_owned(), |r| look.rate(r))
+}
+
+/// « ↓ 29,9 Mo/s   ↑ 327 ko/s », or dashes when the rates are not known.
+pub fn rates(ui: &mut Ui, look: Look, rate: Option<Point>, size: f32) {
     let font = medium_font(size);
-    ui.label(RichText::new(format!("↓ {}", look.rate(rate.rx))).font(font.clone()).color(look.down()));
+    ui.label(RichText::new(format!("↓ {}", shown_rate(look, rate.map(|r| r.rx)))).font(font.clone()).color(look.down()));
     ui.add_space(8.0);
-    ui.label(RichText::new(format!("↑ {}", look.rate(rate.tx))).font(font).color(look.up()));
+    ui.label(RichText::new(format!("↑ {}", shown_rate(look, rate.map(|r| r.tx)))).font(font).color(look.up()));
 }
 
 pub fn span_label(span: Span) -> &'static str {
@@ -254,4 +259,16 @@ pub fn copy_icon(ui: &mut Ui, look: Look, text: impl FnOnce() -> String) -> Resp
         ui.ctx().request_repaint_after(SHOWN);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_rate_is_a_dash() {
+        let look = Look { p: &theme::DARK, language: Language::English, unit: Unit::Bytes };
+        assert_eq!(shown_rate(look, None), "—");
+        assert_eq!(shown_rate(look, Some(0.0)), look.rate(0.0));
+    }
 }

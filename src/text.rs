@@ -56,6 +56,11 @@ texts! {
         "Il manque les appels vidéo, les jeux, les services du système et le nom des serveurs.";
     ProbeWhat: "Allow starts a probe that counts everything and reads server names. It only looks: nothing is blocked or changed.",
         "Autoriser lance une sonde qui compte tout et lit le nom des serveurs. Elle ne fait que regarder : rien n'est bloqué ni modifié.";
+    PartialWhyWindows: "Without administrator rights, Windows gives no rates: only each program's connections.",
+        "Sans les droits d'administrateur, Windows ne donne aucun débit : seulement les connexions de chaque programme.";
+    ProbeWhatWindows: "Allow restarts Polso as administrator, to count everything and read server names. It only looks: nothing is blocked or changed.",
+        "Autoriser relance Polso en administrateur, pour tout compter et lire le nom des serveurs. Il ne fait que regarder : rien n'est bloqué ni modifié.";
+    RefusedAdmin: "Administrator rights were not given.", "Les droits d'administrateur n'ont pas été donnés.";
     Allow: "Allow", "Autoriser";
     Refused: "The password was not given.", "Le mot de passe n'a pas été donné.";
     NoPkexec: "This PC has no pkexec to ask for the password: install polkit to count everything.",
@@ -131,6 +136,12 @@ mod tests {
         assert_eq!(T::Processes.get(fr), "Processus");
         assert_eq!(T::Partial.get(fr), "Vue incomplète");
         assert_eq!(T::Allow.get(fr), "Autoriser");
+        assert_eq!(T::RefusedAdmin.get(fr), "Les droits d'administrateur n'ont pas été donnés.");
+        assert_eq!(T::PartialWhyWindows.get(fr), "Sans les droits d'administrateur, Windows ne donne aucun débit : seulement les connexions de chaque programme.");
+        assert_eq!(
+            T::ProbeWhatWindows.get(fr),
+            "Autoriser relance Polso en administrateur, pour tout compter et lire le nom des serveurs. Il ne fait que regarder : rien n'est bloqué ni modifié."
+        );
     }
 
     #[test]

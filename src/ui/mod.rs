@@ -283,6 +283,11 @@ fn at_launch(demo: bool, root: bool) -> Option<Missing> {
 }
 
 impl App {
+    /// Without rights, Linux still has the TCP counters; Windows has no rates at all.
+    fn rates_known(&self) -> bool {
+        self.demo || self.elevated || cfg!(target_os = "linux")
+    }
+
     fn take(&mut self, report: &Report) {
         self.stats.apply(report);
         for seen in &report.names {
@@ -376,7 +381,7 @@ impl App {
         }
         let reason = match &missing {
             Missing::NotAsked | Missing::Waiting => None,
-            Missing::Refused => Some(look.t(T::Refused).to_owned()),
+            Missing::Refused => Some(look.t(if cfg!(windows) { T::RefusedAdmin } else { T::Refused }).to_owned()),
             Missing::NoPkexec => Some(look.t(T::NoPkexec).to_owned()),
             Missing::Stopped(why) => Some(format!("{} {why}", look.t(T::Stopped))),
         };
@@ -391,7 +396,7 @@ impl App {
                     if let Some(reason) = reason {
                         widgets::problem(ui, look, &reason);
                     }
-                    widgets::caption(ui, look, look.t(T::PartialWhy));
+                    widgets::caption(ui, look, look.t(if cfg!(windows) { T::PartialWhyWindows } else { T::PartialWhy }));
                 })
                 .response
                 .rect;
@@ -401,7 +406,7 @@ impl App {
             // Beside the text, whatever its height.
             let place = Rect::from_min_max(pos2(full.right() - BUTTON, text.top()), pos2(full.right(), text.bottom()));
             let mut beside = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(Layout::right_to_left(Align::Center)));
-            beside.add(widgets::filled(look.t(T::Allow), p.amber, p.on_amber)).on_hover_text(look.t(T::ProbeWhat)).clicked()
+            beside.add(widgets::filled(look.t(T::Allow), p.amber, p.on_amber)).on_hover_text(look.t(if cfg!(windows) { T::ProbeWhatWindows } else { T::ProbeWhat })).clicked()
         });
         if allow {
             self.allow();

@@ -45,7 +45,7 @@ fn global_card(app: &mut App, ui: &mut Ui, look: Look) {
     let mut chosen = span;
     widgets::card(ui, look, look.p.hairline, |ui| {
         ui.horizontal(|ui| {
-            widgets::rates(ui, look, points.last().copied().unwrap_or_default(), 18.0);
+            widgets::rates(ui, look, Some(points.last().copied().unwrap_or_default()), 18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| widgets::span_picker(ui, look, &mut chosen));
         })
         .response
@@ -83,13 +83,15 @@ fn sort(views: &mut [ProgramView], by: Sort) {
 }
 
 fn list_card(app: &mut App, ui: &mut Ui, look: Look) {
+    let known = app.rates_known();
     let query = app.list.search.trim().to_lowercase();
     let mut views = app.stats.programs();
     if !query.is_empty() {
         views.retain(|v| matches(app, v, &query));
     }
     sort(&mut views, app.list.sort);
-    let (idle, active): (Vec<ProgramView>, Vec<ProgramView>) = views.into_iter().partition(|v| v.idle);
+    // Without rates, nothing is known to be idle.
+    let (idle, active): (Vec<ProgramView>, Vec<ProgramView>) = views.into_iter().partition(|v| known && v.idle);
     let mut open = None;
     let untracked = app.stats.untracked();
     widgets::card(ui, look, look.p.hairline, |ui| {
@@ -101,7 +103,7 @@ fn list_card(app: &mut App, ui: &mut Ui, look: Look) {
             widgets::caption(ui, look, look.t(empty));
         }
         for view in &active {
-            if row(ui, look, view).clicked() {
+            if row(ui, look, view, known).clicked() {
                 open = Some(view.id.key.clone());
             }
         }
@@ -112,7 +114,7 @@ fn list_card(app: &mut App, ui: &mut Ui, look: Look) {
             }
             if unfolded {
                 for view in &idle {
-                    if row(ui, look, view).clicked() {
+                    if row(ui, look, view, known).clicked() {
                         open = Some(view.id.key.clone());
                     }
                 }
@@ -151,24 +153,27 @@ fn header_row(ui: &mut Ui, look: Look, app: &mut App) {
     }
 }
 
-fn row(ui: &mut Ui, look: Look, view: &ProgramView) -> Response {
+fn row(ui: &mut Ui, look: Look, view: &ProgramView, known: bool) -> Response {
     let p = look.p;
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(6), p.raised);
     }
     let columns = Columns::of(rect);
-    let active = !view.idle;
+    let active = known && !view.idle;
     let dot = pos2(columns.name.left() + 9.0, rect.center().y);
     ui.painter().circle_filled(dot, 4.0, if active { p.sage } else { p.hairline });
     let name = columns.name.with_min_x(columns.name.left() + 22.0);
     let body = widgets::body_font(ui);
-    let color = if active { p.text } else { p.muted };
+    let color = if active || !known { p.text } else { p.muted };
     widgets::text_in(ui, name, &view.id.label, body.clone(), color, Align2::LEFT_CENTER);
-    graph::sparkline(ui, columns.spark, look, &view.sparkline);
-    widgets::text_in(ui, columns.down, &look.rate(view.rate.rx), body.clone(), look.down(), Align2::RIGHT_CENTER);
-    widgets::text_in(ui, columns.up, &look.rate(view.rate.tx), body.clone(), look.up(), Align2::RIGHT_CENTER);
-    let total = look.size(view.total_rx + view.total_tx);
+    if known {
+        graph::sparkline(ui, columns.spark, look, &view.sparkline);
+    }
+    let rate = |value: f64| widgets::shown_rate(look, known.then_some(value));
+    widgets::text_in(ui, columns.down, &rate(view.rate.rx), body.clone(), look.down(), Align2::RIGHT_CENTER);
+    widgets::text_in(ui, columns.up, &rate(view.rate.tx), body.clone(), look.up(), Align2::RIGHT_CENTER);
+    let total = if known { look.size(view.total_rx + view.total_tx) } else { "—".to_owned() };
     widgets::text_in(ui, columns.total, &total, body, p.muted, Align2::RIGHT_CENTER);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

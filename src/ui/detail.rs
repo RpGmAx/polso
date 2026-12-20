@@ -67,9 +67,12 @@ pub fn show(app: &mut App, ui: &mut Ui, look: Look, key: &str) {
         app.screen = Screen::Home;
         return;
     };
+    let known = app.rates_known();
     app.banner(ui, look);
-    graph_card(app, ui, look, &detail);
-    servers_card(app, ui, look, &detail);
+    if known {
+        graph_card(app, ui, look, &detail);
+    }
+    servers_card(app, ui, look, &detail, known);
     if !detail.listening.is_empty() {
         let ports: BTreeSet<(&str, u16)> = detail.listening.iter().map(|l| (proto(l.proto), l.port)).collect();
         let ports: Vec<String> = ports.into_iter().map(|(proto, port)| format!("{proto} {port}")).collect();
@@ -98,7 +101,7 @@ fn graph_card(app: &mut App, ui: &mut Ui, look: Look, detail: &ProgramDetail) {
     widgets::card(ui, look, look.p.hairline, |ui| {
         ui.horizontal(|ui| {
             let now = detail.history.last().copied().filter(|p| now_ms().saturating_sub(p.at_ms) < 3_000);
-            widgets::rates(ui, look, now.unwrap_or_default(), 16.0);
+            widgets::rates(ui, look, Some(now.unwrap_or_default()), 16.0);
             ui.add_space(12.0);
             widgets::caption(ui, look, format!("{} {}", look.t(T::Total), look.size(detail.total_rx + detail.total_tx)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| widgets::span_picker(ui, look, &mut chosen));
@@ -118,7 +121,7 @@ fn proto(proto: Proto) -> &'static str {
     }
 }
 
-fn servers_card(app: &mut App, ui: &mut Ui, look: Look, detail: &ProgramDetail) {
+fn servers_card(app: &mut App, ui: &mut Ui, look: Look, detail: &ProgramDetail, known: bool) {
     let servers = servers(app, detail);
     widgets::card(ui, look, look.p.hairline, |ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
@@ -137,7 +140,7 @@ fn servers_card(app: &mut App, ui: &mut Ui, look: Look, detail: &ProgramDetail) 
                 app.reverse.request(server.addr);
             }
             let unfolded = app.unfolded.contains(&server.shown);
-            if server_row(ui, look, server, unfolded).clicked() {
+            if server_row(ui, look, server, unfolded, known).clicked() {
                 if unfolded {
                     app.unfolded.remove(&server.shown);
                 } else {
@@ -146,7 +149,7 @@ fn servers_card(app: &mut App, ui: &mut Ui, look: Look, detail: &ProgramDetail) 
             }
             if unfolded {
                 for connection in server.connections.iter().take(ROWS_MAX) {
-                    connection_row(ui, look, connection);
+                    connection_row(ui, look, connection, known);
                 }
                 if server.connections.len() > ROWS_MAX {
                     widgets::caption(ui, look, text::more(server.connections.len() - ROWS_MAX, look.language));
@@ -171,7 +174,7 @@ fn columns(row: Rect) -> [Rect; 5] {
     [name, down, up, total, copy]
 }
 
-fn server_row(ui: &mut Ui, look: Look, server: &Server, unfolded: bool) -> Response {
+fn server_row(ui: &mut Ui, look: Look, server: &Server, unfolded: bool, known: bool) -> Response {
     let p = look.p;
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     if response.hovered() {
@@ -188,10 +191,11 @@ fn server_row(ui: &mut Ui, look: Look, server: &Server, unfolded: bool) -> Respo
     let body = widgets::body_font(ui);
     widgets::text_in(ui, name.with_min_x(name.left() + 22.0), &server.shown, body.clone(), color, Align2::LEFT_CENTER);
     if server.open {
-        widgets::text_in(ui, down, &look.rate(server.rate.rx), body.clone(), look.down(), Align2::RIGHT_CENTER);
-        widgets::text_in(ui, up, &look.rate(server.rate.tx), body.clone(), look.up(), Align2::RIGHT_CENTER);
+        let rate = |value: f64| widgets::shown_rate(look, known.then_some(value));
+        widgets::text_in(ui, down, &rate(server.rate.rx), body.clone(), look.down(), Align2::RIGHT_CENTER);
+        widgets::text_in(ui, up, &rate(server.rate.tx), body.clone(), look.up(), Align2::RIGHT_CENTER);
     }
-    let size = look.size(server.total);
+    let size = if known { look.size(server.total) } else { "—".to_owned() };
     widgets::text_in(ui, total, &size, body, p.muted, Align2::RIGHT_CENTER);
     let copied = || match server.shown == server.addr.to_string() {
         true => server.shown.clone(),
@@ -215,7 +219,7 @@ fn clock(at_ms: u64) -> String {
     chrono::Local.timestamp_millis_opt(at_ms as i64).single().map_or_else(String::new, |t| t.format("%H:%M:%S").to_string())
 }
 
-fn connection_row(ui: &mut Ui, look: Look, connection: &Connection) {
+fn connection_row(ui: &mut Ui, look: Look, connection: &Connection, known: bool) {
     let p = look.p;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     let [name, down, up, total, _] = columns(rect);
@@ -229,12 +233,14 @@ fn connection_row(ui: &mut Ui, look: Look, connection: &Connection) {
     let mono = egui::FontId::monospace(12.0);
     widgets::text_in(ui, name.with_min_x(name.left() + 34.0), &line, mono, color, Align2::LEFT_CENTER);
     let small = widgets::small_font(ui);
-    if !closed {
+    if known && !closed {
         widgets::text_in(ui, down, &look.rate(connection.rate.rx), small.clone(), color, Align2::RIGHT_CENTER);
         widgets::text_in(ui, up, &look.rate(connection.rate.tx), small.clone(), color, Align2::RIGHT_CENTER);
     }
-    let size = look.size(connection.total_rx + connection.total_tx);
-    widgets::text_in(ui, total, &size, small, color, Align2::RIGHT_CENTER);
+    if known {
+        let size = look.size(connection.total_rx + connection.total_tx);
+        widgets::text_in(ui, total, &size, small, color, Align2::RIGHT_CENTER);
+    }
 }
 
 #[cfg(test)]
