@@ -11,6 +11,7 @@ pub struct TcpCounters {
     pub cookie: u64,
     pub local: SocketAddr,
     pub remote: SocketAddr,
+    pub uid: u32,
     pub inode: u64,
     /// Sent and acknowledged, so without retransmissions.
     pub sent: u64,
@@ -133,8 +134,9 @@ fn read_socket(m: &[u8]) -> Option<TcpCounters> {
     let local = SocketAddr::new(normalise(address(8)?), port(4)?);
     let remote = SocketAddr::new(normalise(address(24)?), port(6)?);
     let cookie = u64::from(u32_ne(m, 44)?) | u64::from(u32_ne(m, 48)?) << 32;
+    let uid = u32_ne(m, 64)?;
     let inode = u64::from(u32_ne(m, 68)?);
-    let mut counters = TcpCounters { cookie, local, remote, inode, sent: 0, received: 0 };
+    let mut counters = TcpCounters { cookie, local, remote, uid, inode, sent: 0, received: 0 };
     let mut at = 72;
     while let (Some(length), Some(kind)) = (u16_ne(m, at), u16_ne(m, at + 2)) {
         let length = usize::from(length);
@@ -204,7 +206,17 @@ mod tests {
 
     fn counters(cookie: u64, sent: u64, received: u64) -> TcpCounters {
         let at = "127.0.0.1:1".parse().unwrap();
-        TcpCounters { cookie, local: at, remote: at, inode: 1, sent, received }
+        TcpCounters { cookie, local: at, remote: at, uid: 1000, inode: 1, sent, received }
+    }
+
+    #[test]
+    fn reads_the_owner_and_inode_of_a_socket() {
+        let mut m = vec![0u8; 72];
+        m[0] = libc::AF_INET as u8;
+        m[64..68].copy_from_slice(&1234u32.to_ne_bytes());
+        m[68..72].copy_from_slice(&5678u32.to_ne_bytes());
+        let c = read_socket(&m).unwrap();
+        assert_eq!((c.uid, c.inode), (1234, 5678));
     }
 
     #[test]
@@ -259,6 +271,8 @@ mod tests {
         assert_eq!(sending.remote, server.local_addr().unwrap());
         assert_ne!(sending.cookie, receiving.cookie);
         assert!(sending.inode > 0);
+        // SAFETY: plain system call.
+        assert_eq!(sending.uid, unsafe { libc::geteuid() });
     }
 
     #[test]
