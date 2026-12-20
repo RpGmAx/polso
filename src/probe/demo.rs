@@ -30,7 +30,7 @@ const FLOWS: &[Flow] = &[
 ];
 
 fn process(pid: u32, exe: &str, cgroup: String) -> ProcessInfo {
-    ProcessInfo { pid, ppid: 1, start_time: 1, exe: exe.into(), cmdline: vec![exe.into()], user: "alex".into(), cgroup, container: None }
+    ProcessInfo { pid, ppid: 1, start_time: 1, exe: exe.into(), cmdline: vec![exe.into()], user: "alex".into(), cgroup, ..Default::default() }
 }
 
 fn processes() -> Vec<ProcessInfo> {

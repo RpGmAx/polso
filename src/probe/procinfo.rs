@@ -34,7 +34,7 @@ pub fn read(pid: u32) -> Option<ProcessInfo> {
         .and_then(|s| s.lines().find_map(|l| l.strip_prefix("0::")).map(str::to_owned))
         .unwrap_or_default();
     let container = docker_name(&cgroup);
-    Some(ProcessInfo { pid, ppid, start_time, exe, cmdline, user: uid.map(user_name).unwrap_or_default(), cgroup, container })
+    Some(ProcessInfo { pid, ppid, start_time, exe, cmdline, user: uid.map(user_name).unwrap_or_default(), cgroup, container, ..Default::default() })
 }
 
 /// For a process gone before it could be read: the name the kernel gave.

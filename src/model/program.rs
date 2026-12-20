@@ -83,6 +83,10 @@ fn strip_instance(unit: &str) -> &str {
 }
 
 fn alone(process: &ProcessInfo) -> (Kind, String, String) {
+    let path = process.exe.to_string_lossy();
+    if is_windows_path(&path) {
+        return windows(process, &path);
+    }
     let exe = file_name(&process.exe);
     let windows_program = process.cmdline.iter().find(|a| a.to_ascii_lowercase().ends_with(".exe"));
     if let Some(program) = windows_program {
@@ -99,6 +103,28 @@ fn alone(process: &ProcessInfo) -> (Kind, String, String) {
         return (Kind::Exe, format!("exe:{name}"), last_part(&name).to_owned());
     }
     (Kind::Exe, format!("exe:{}", process.exe.display()), exe)
+}
+
+fn is_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(r"\\") || (bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\')
+}
+
+/// Windows Update and its neighbours all run as svchost.exe: the service tells them apart.
+fn windows(process: &ProcessInfo, path: &str) -> (Kind, String, String) {
+    let file = last_part(path);
+    if file.eq_ignore_ascii_case("svchost.exe") {
+        if !process.services.is_empty() {
+            let names = process.services.join(", ");
+            return (Kind::Service, format!("svc:{names}"), names);
+        }
+        let group = process.cmdline.iter().skip_while(|a| !a.eq_ignore_ascii_case("-k")).nth(1);
+        let label = group.map_or_else(|| "svchost".to_owned(), |g| format!("svchost ({g})"));
+        return (Kind::Service, format!("svc:{label}"), label);
+    }
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let label = process.description.clone().filter(|d| !d.trim().is_empty()).unwrap_or_else(|| stem.to_owned());
+    (Kind::Exe, format!("exe:{}", path.to_lowercase()), label)
 }
 
 #[cfg(test)]
@@ -166,6 +192,28 @@ mod tests {
         assert_eq!(of(&steam, &[&script, &user_manager]).key, "app:steam");
         assert_eq!(of(&helper, &[&steam, &script, &user_manager]).key, "app:steam");
         assert_eq!(of(&helper, &[&steam, &script]).key, "app:steam", "the unit's manager is not always known");
+    }
+
+    #[test]
+    fn windows_programs_group_by_path_and_show_their_description() {
+        let mut chrome = process(r"C:\Program Files\Google\Chrome\Application\chrome.exe", &["chrome.exe", "--type=renderer"], "");
+        chrome.description = Some("Google Chrome".into());
+        let id = of(&chrome, &[]);
+        assert_eq!((id.kind, id.key.as_str(), id.label.as_str()), (Kind::Exe, r"exe:c:\program files\google\chrome\application\chrome.exe", "Google Chrome"));
+        let bare = of(&process(r"C:\Tools\sync.exe", &["sync.exe"], ""), &[]);
+        assert_eq!(bare.label, "sync");
+    }
+
+    #[test]
+    fn svchost_is_split_by_service() {
+        let mut update = process(r"C:\Windows\System32\svchost.exe", &["svchost.exe", "-k", "netsvcs", "-p"], "");
+        update.services = vec!["Windows Update".into()];
+        let id = of(&update, &[]);
+        assert_eq!((id.kind, id.key.as_str(), id.label.as_str()), (Kind::Service, "svc:Windows Update", "Windows Update"));
+        update.services = vec!["BITS".into(), "Delivery Optimization".into()];
+        assert_eq!(of(&update, &[]).label, "BITS, Delivery Optimization");
+        update.services.clear();
+        assert_eq!(of(&update, &[]).label, "svchost (netsvcs)");
     }
 
     #[test]

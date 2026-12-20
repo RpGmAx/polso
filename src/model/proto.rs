@@ -56,6 +56,12 @@ pub struct ProcessInfo {
     /// The cgroup path, without the `0::` prefix.
     pub cgroup: String,
     pub container: Option<String>,
+    /// Windows: the executable's own description, as Task Manager shows it.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Windows: display names of the services the process runs, sorted.
+    #[serde(default)]
+    pub services: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
