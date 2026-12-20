@@ -62,6 +62,7 @@ enum Missing {
     Waiting,
     Refused,
     NoPkexec,
+    AlreadyCounting,
     Stopped(String),
 }
 
@@ -289,7 +290,6 @@ fn direct3d(plain: bool) -> eframe::egui_wgpu::WgpuConfiguration {
     }
 }
 
-/// Root needs no password: the probe starts at once.
 #[derive(Debug, PartialEq)]
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 enum Launch {
@@ -312,6 +312,11 @@ fn arguments() -> &'static str {
     if is_plain() { PLAIN } else { "" }
 }
 
+fn offers_allow(missing: &Missing) -> bool {
+    !matches!(missing, Missing::NoPkexec | Missing::AlreadyCounting)
+}
+
+/// Root needs no password: the probe starts at once.
 fn at_launch(demo: bool, root: bool) -> Option<Missing> {
     match (demo, root) {
         (true, _) => None,
@@ -385,6 +390,10 @@ impl App {
                     self.asking = None;
                     self.missing = Some(Missing::NoPkexec);
                 }
+                SourceEvent::AlreadyCounting => {
+                    self.asking = None;
+                    self.missing = Some(Missing::AlreadyCounting);
+                }
             }
         }
         for (addr, name) in self.reverse.answers() {
@@ -405,14 +414,19 @@ impl App {
         self.cards.history.iter().filter(|p| p.at_ms > from).copied().collect()
     }
 
-    #[cfg(target_os = "linux")]
     fn allow(&mut self) {
+        // Already administrator, after the count stopped: start it again here.
+        #[cfg(windows)]
+        if !elevate::is_admin() {
+            self.restart();
+            return;
+        }
         self.asking = Some(probe::start(Mode::Elevated));
         self.missing = Some(Missing::Waiting);
     }
 
     #[cfg(windows)]
-    fn allow(&mut self) {
+    fn restart(&mut self) {
         let (answer, restarting) = std::sync::mpsc::channel();
         std::thread::spawn(move || answer.send(elevate::restart(arguments())));
         self.restarting = Some(restarting);
@@ -433,18 +447,20 @@ impl App {
         let Some(missing) = self.missing.clone() else { return };
         let p = look.p;
         if missing == Missing::Waiting {
-            widgets::card(ui, look, p.hairline, |ui| widgets::caption(ui, look, look.t(T::Waiting)));
+            let waiting = if cfg!(windows) { T::Starting } else { T::Waiting };
+            widgets::card(ui, look, p.hairline, |ui| widgets::caption(ui, look, look.t(waiting)));
             return;
         }
         let reason = match &missing {
             Missing::NotAsked | Missing::Waiting => None,
             Missing::Refused => Some(look.t(if cfg!(windows) { T::RefusedAdmin } else { T::Refused }).to_owned()),
             Missing::NoPkexec => Some(look.t(T::NoPkexec).to_owned()),
+            Missing::AlreadyCounting => Some(look.t(T::AlreadyCounting).to_owned()),
             Missing::Stopped(why) => Some(format!("{} {why}", look.t(T::Stopped))),
         };
         let allow = widgets::card(ui, look, p.amber, |ui| {
             const BUTTON: f32 = 110.0;
-            let shown = missing != Missing::NoPkexec;
+            let shown = offers_allow(&missing);
             let full = ui.max_rect();
             let text_width = if shown { full.width() - BUTTON - 12.0 } else { full.width() };
             let text = ui
@@ -453,7 +469,9 @@ impl App {
                     if let Some(reason) = reason {
                         widgets::problem(ui, look, &reason);
                     }
-                    widgets::caption(ui, look, look.t(if cfg!(windows) { T::PartialWhyWindows } else { T::PartialWhy }));
+                    if missing != Missing::AlreadyCounting {
+                        widgets::caption(ui, look, look.t(if cfg!(windows) { T::PartialWhyWindows } else { T::PartialWhy }));
+                    }
                 })
                 .response
                 .rect;
@@ -653,6 +671,13 @@ mod tests {
         assert_eq!(at_launch(false, false), Some(Missing::NotAsked));
         assert_eq!(at_launch(false, true), Some(Missing::Waiting), "root starts the probe at once");
         assert_eq!(at_launch(true, true), None);
+    }
+
+    #[test]
+    fn allow_is_offered_only_when_it_can_help() {
+        assert!(offers_allow(&Missing::Refused) && offers_allow(&Missing::Stopped("x".into())));
+        assert!(!offers_allow(&Missing::NoPkexec));
+        assert!(!offers_allow(&Missing::AlreadyCounting), "another window counts: asking again changes nothing");
     }
 
     #[test]

@@ -4,7 +4,7 @@ mod etw;
 mod procs;
 mod tables;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -67,7 +67,9 @@ pub fn start_elevated() -> Source {
     }
     let mutex = Owned(mutex);
     if already {
-        return failed("another Polso window is already counting".to_owned());
+        let (sender, events) = channel();
+        let _ = sender.send(SourceEvent::AlreadyCounting);
+        return Source { events, _keep: None };
     }
     let seen = Arc::new(Mutex::new(etw::Seen::default()));
     let trace = match etw::start(&seen) {
@@ -76,30 +78,38 @@ pub fn start_elevated() -> Source {
     };
     let (sender, events) = channel();
     std::thread::spawn(move || {
+        let mut describer = procs::Describer::default();
         for tick in 1u64.. {
             next_second();
+            if !etw::running() {
+                let why = "Windows stopped the network event session".to_owned();
+                let _ = sender.send(SourceEvent::Message(ProbeMessage::Failed(why)));
+                return;
+            }
             let open = (tick % TABLE_EVERY == 0).then(tables::connections);
-            let mut report = Report { at_ms: now_ms(), ..Report::default() };
-            {
+            let (mut report, pending, known) = {
                 let mut seen = etw::lock(&seen);
                 if let Some(open) = &open {
                     let open: Vec<_> = open.iter().map(|&(_, local, remote)| (local, remote)).collect();
                     seen.tally.close_missing(&open);
                 }
-                (report.flows, report.closed) = seen.tally.take();
-                let pids: HashSet<u32> = report.flows.iter().map(|f| f.pid).collect();
-                for pid in pids {
-                    if stale(&seen.known, pid) {
-                        seen.describe(pid);
-                    }
-                }
-                report.processes = std::mem::take(&mut seen.processes);
-                report.names = std::mem::take(&mut seen.names);
-            }
+                let (flows, closed) = seen.tally.take();
+                let names = std::mem::take(&mut seen.names);
+                let report = Report { at_ms: now_ms(), flows, closed, names, ..Report::default() };
+                (report, std::mem::take(&mut seen.pending), seen.known.clone())
+            };
             if tick % LISTENING_EVERY == 1 {
                 report.listening = Some(tables::listening());
-                describe_listeners(&report, &seen);
-                report.processes.append(&mut etw::lock(&seen).processes);
+            }
+            // Programs that only listen send no event, and would stay nameless.
+            let seen_now = report.flows.iter().map(|f| f.pid).chain(report.listening.iter().flatten().map(|l| l.pid));
+            let mut todo: BTreeSet<u32> = pending.into_iter().collect();
+            todo.extend(seen_now.filter(|pid| stale(&known, *pid)).collect::<Vec<_>>());
+            for pid in todo {
+                let started = etw::lock(&seen).launched.get(&pid).cloned();
+                let info = describer.describe(pid, started.as_ref());
+                etw::lock(&seen).known.insert(pid, info.as_ref().map_or(0, |i| i.start_time));
+                report.processes.extend(info);
             }
             if sender.send(SourceEvent::Message(ProbeMessage::Report(report))).is_err() {
                 return;
@@ -107,16 +117,6 @@ pub fn start_elevated() -> Source {
         }
     });
     Source { events, _keep: Some(Box::new(Running { _trace: trace, _mutex: mutex })) }
-}
-
-/// Programs that only listen send no event, and would stay nameless.
-fn describe_listeners(report: &Report, seen: &Mutex<etw::Seen>) {
-    let mut seen = etw::lock(seen);
-    for listen in report.listening.iter().flatten() {
-        if stale(&seen.known, listen.pid) {
-            seen.describe(listen.pid);
-        }
-    }
 }
 
 /// Not described yet, or its pid now belongs to a newer process. A process gone keeps its description.
@@ -151,7 +151,7 @@ pub fn start_unprivileged() -> Receiver<SourceEvent> {
                 if !stale(&known, pid) {
                     continue;
                 }
-                let info = describer.describe(pid);
+                let info = describer.describe(pid, None);
                 known.insert(pid, info.as_ref().map_or(0, |i| i.start_time));
                 report.processes.extend(info);
             }

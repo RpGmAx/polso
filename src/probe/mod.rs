@@ -40,6 +40,8 @@ pub enum SourceEvent {
     Refused,
     /// No graphical way to ask for the password.
     NoPkexec,
+    /// Windows: another Polso holds the one event session of the machine.
+    AlreadyCounting,
     /// The probe stopped; why, as far as known.
     Ended(String),
 }

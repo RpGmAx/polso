@@ -60,6 +60,8 @@ texts! {
         "Sans les droits d'administrateur, Windows ne donne aucun débit : seulement les connexions de chaque programme.";
     ProbeWhatWindows: "Allow restarts Polso as administrator, to count everything and read server names. It only looks: nothing is blocked or changed.",
         "Autoriser relance Polso en administrateur, pour tout compter et lire le nom des serveurs. Il ne fait que regarder : rien n'est bloqué ni modifié.";
+    Starting: "Starting the count…", "Démarrage de la mesure…";
+    AlreadyCounting: "Another Polso window is already counting.", "Une autre fenêtre de Polso compte déjà.";
     RefusedAdmin: "Administrator rights were not given.", "Les droits d'administrateur n'ont pas été donnés.";
     Allow: "Allow", "Autoriser";
     Refused: "The password was not given.", "Le mot de passe n'a pas été donné.";
@@ -136,6 +138,8 @@ mod tests {
         assert_eq!(T::Processes.get(fr), "Processus");
         assert_eq!(T::Partial.get(fr), "Vue incomplète");
         assert_eq!(T::Allow.get(fr), "Autoriser");
+        assert_eq!(T::Starting.get(fr), "Démarrage de la mesure…");
+        assert_eq!(T::AlreadyCounting.get(fr), "Une autre fenêtre de Polso compte déjà.");
         assert_eq!(T::RefusedAdmin.get(fr), "Les droits d'administrateur n'ont pas été donnés.");
         assert_eq!(T::PartialWhyWindows.get(fr), "Sans les droits d'administrateur, Windows ne donne aucun débit : seulement les connexions de chaque programme.");
         assert_eq!(

@@ -251,6 +251,14 @@ fn services(pid: u32) -> Vec<String> {
     found
 }
 
+/// A process as its start event told it.
+#[derive(Clone, Debug)]
+pub struct Started {
+    /// The kernel's path: `\Device\HarddiskVolume3\…`.
+    pub exe: PathBuf,
+    pub ppid: u32,
+}
+
 /// Describes processes, reading each program file's description once.
 #[derive(Default)]
 pub struct Describer {
@@ -258,20 +266,20 @@ pub struct Describer {
 }
 
 impl Describer {
-    pub fn describe(&mut self, pid: u32) -> Option<ProcessInfo> {
+    /// `started`: the process's start event, if seen; all that is left of a process that ended
+    /// with nobody holding it.
+    pub fn describe(&mut self, pid: u32, started: Option<&Started>) -> Option<ProcessInfo> {
         if pid == SYSTEM || pid == 0 {
             return Some(ProcessInfo { pid: SYSTEM, cmdline: vec!["System".to_owned()], ..Default::default() });
         }
-        let process = open(pid)?;
-        let exe = image(&process).unwrap_or_default();
-        let description = match self.descriptions.get(&exe) {
-            Some(known) => known.clone(),
-            None => {
-                let found = file_description(&exe);
-                self.descriptions.insert(exe.clone(), found.clone());
-                found
-            }
+        let started_exe = || started.map(|s| PathBuf::from(dos_path(&s.exe.to_string_lossy(), &drives()).unwrap_or_else(|| s.exe.to_string_lossy().into_owned())));
+        let Some(process) = open(pid) else {
+            let exe = started_exe()?;
+            let description = self.description(&exe);
+            return Some(ProcessInfo { pid, ppid: started.map_or(0, |s| s.ppid), exe, description, ..Default::default() });
         };
+        let exe = image(&process).or_else(started_exe).unwrap_or_default();
+        let description = self.description(&exe);
         let is_svchost = exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("svchost.exe"));
         Some(ProcessInfo {
             pid,
@@ -284,6 +292,10 @@ impl Describer {
             exe,
             ..Default::default()
         })
+    }
+
+    fn description(&mut self, exe: &Path) -> Option<String> {
+        self.descriptions.entry(exe.to_owned()).or_insert_with(|| file_description(exe)).clone()
     }
 }
 
@@ -301,7 +313,7 @@ mod tests {
 
     #[test]
     fn this_process_is_described() {
-        let me = Describer::default().describe(std::process::id()).unwrap();
+        let me = Describer::default().describe(std::process::id(), None).unwrap();
         assert_eq!(me.exe, std::env::current_exe().unwrap());
         assert!(!me.cmdline.is_empty() && !me.user.is_empty() && me.start_time > 0, "{me:?}");
         assert_eq!(start_time(std::process::id()), Some(me.start_time));

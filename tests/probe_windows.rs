@@ -123,6 +123,8 @@ fn a_short_lived_process_keeps_its_name() {
         .unwrap();
     let pid = child.id();
     assert!(child.wait().unwrap().success());
+    // As after a script step: nothing keeps the ended process open.
+    drop(child);
     let exe = std::env::current_exe().unwrap();
     let (mut described, mut sent) = (Vec::new(), 0);
     let named = |described: &[ProcessInfo]| described.iter().any(|p| p.exe.to_string_lossy().eq_ignore_ascii_case(&exe.to_string_lossy()));
@@ -155,7 +157,7 @@ fn a_second_probe_leaves_the_first_alone() {
     let first = started();
     let second = start(Mode::Elevated);
     match second.events.recv_timeout(Duration::from_secs(15)) {
-        Ok(SourceEvent::Message(ProbeMessage::Failed(why))) => assert!(why.contains("another Polso"), "{why}"),
+        Ok(SourceEvent::AlreadyCounting) => {}
         other => panic!("the second probe should refuse: {other:?}"),
     }
     let listener = TcpListener::bind(SocketAddr::new(lan(), 0)).unwrap();
@@ -190,4 +192,18 @@ fn a_closed_connection_is_told_closed() {
     });
     assert!(id.is_some(), "the connection was not counted");
     assert!(closed, "the connection was not told closed");
+}
+
+#[test]
+#[ignore]
+fn a_session_stopped_from_outside_is_told() {
+    let source = started();
+    ferrisetw::trace::stop_trace_by_name("Polso").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(SourceEvent::Message(ProbeMessage::Failed(_))) = source.events.recv_timeout(Duration::from_secs(2)) {
+            return;
+        }
+    }
+    panic!("the window was not told that counting stopped");
 }
