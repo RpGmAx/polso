@@ -1,6 +1,7 @@
 //! Where the window's figures come from: the root probe, what any user may see, or a demo.
 
 pub mod demo;
+pub mod tally;
 #[cfg(target_os = "linux")]
 pub mod capture;
 #[cfg(target_os = "linux")]

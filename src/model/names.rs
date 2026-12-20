@@ -7,6 +7,11 @@ use super::proto::{NameSeen, NameSource, normalise};
 
 const MAX_ANSWERS: usize = 32;
 
+/// The addresses in the `QueryResults` of a Windows DNS-Client event; CNAME entries are skipped.
+pub fn dns_results(results: &str) -> Vec<IpAddr> {
+    results.split(';').filter_map(|entry| entry.trim().parse().ok()).map(normalise).collect()
+}
+
 /// The addresses a DNS answer gives, each with the name that was asked for.
 pub fn parse_dns(message: &[u8]) -> Vec<(IpAddr, String)> {
     dns(message).unwrap_or_default()
@@ -210,6 +215,15 @@ mod tests {
         let IpAddr::V6(v6_bytes) = v6 else { unreachable!() };
         let m = answer("Example.org", &[(QUESTION, 1, &[93, 184, 215, 14]), (QUESTION, 28, &v6_bytes.octets())]);
         assert_eq!(parse_dns(&m), vec![("93.184.215.14".parse().unwrap(), "example.org".into()), (v6, "example.org".into())]);
+    }
+
+    #[test]
+    fn windows_dns_results_give_the_addresses() {
+        let v4 = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(dns_results("::ffff:162.159.140.220;::ffff:172.66.0.218;"), vec![v4("162.159.140.220"), v4("172.66.0.218")]);
+        assert!(dns_results("").is_empty());
+        assert_eq!(dns_results("type:  5 cdn.x.net;1.2.3.4;"), vec![v4("1.2.3.4")]);
+        assert_eq!(dns_results("2606:4700::6810:84e5;"), vec![v4("2606:4700::6810:84e5")]);
     }
 
     #[test]
